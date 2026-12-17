@@ -9,6 +9,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite.zig");
 const fuzzy = @import("fuzzy.zig");
+const syntax = @import("syntax.zig");
 
 const Index = @This();
 
@@ -822,11 +823,15 @@ const TopK = struct {
     }
 };
 
-fn scanRange(snap: *const Snapshot, q: *const fuzzy.Query, filter: Filter, now: i64, start: usize, end: usize, top: *TopK) void {
+fn scanRange(snap: *const Snapshot, q: *const fuzzy.Query, filter: Filter, ex: *const syntax.Parsed, now: i64, start: usize, end: usize, top: *TopK) void {
     const filtered = filter.isActive();
+    const extras = !ex.isPlain();
+    const recency_only = q.isEmpty();
     for (snap.entries[start..end], start..) |e, i| {
         if (filtered and !filter.matches(snap.path(e), e)) continue;
-        const s = fuzzy.score(q, snap.path(e), e.name_off, e.path_mask, e.name_mask, e.mtime, now);
+        if (extras and !syntax.matchesExtras(ex, snap.path(e), e.name_off, e.is_dir, e.size)) continue;
+        // Filters with no text: list what matches, newest first.
+        const s = if (recency_only) @as(i32, @intCast(@min(@max(e.mtime, 60), @as(i64, std.math.maxInt(i32)) * 60) / 60)) else fuzzy.score(q, snap.path(e), e.name_off, e.path_mask, e.name_mask, e.mtime, now);
         if (s != 0) top.insert(.{ .idx = @intCast(i), .score = s, .len = e.len });
     }
 }
@@ -836,8 +841,20 @@ pub fn search(self: *Index, arena: Allocator, query: []const u8, now: i64, out: 
 }
 
 pub fn searchFiltered(self: *Index, arena: Allocator, query: []const u8, filter: Filter, now: i64, out: []Hit) !usize {
-    const q = fuzzy.Query.parse(query);
-    if (q.isEmpty() or out.len == 0) return 0;
+    var ex: syntax.Parsed = undefined;
+    syntax.parseInto(&ex, query);
+    const q = fuzzy.Query.parse(ex.text());
+    var f = filter;
+    if (f.scope == .all) f.scope = switch (ex.scope) {
+        .all => .all,
+        .files => .files,
+        .folders => .folders,
+    };
+    if (f.kind == .any) f.kind = @fromBackingInt(@intCast(@backingInt(ex.kind)));
+    f.min_size = @max(f.min_size, ex.min_size);
+    // An empty query is fine when something else narrows the search (#18).
+    if (out.len == 0 or (q.isEmpty() and !f.isActive() and ex.isPlain())) return 0;
+    const filter_eff = f;
     const k = @min(out.len, max_hits);
 
     self.mem_mutex.lockUncancelable(self.io);
@@ -850,7 +867,7 @@ pub fn searchFiltered(self: *Index, arena: Allocator, query: []const u8, filter:
     const nthreads = if (total < parallel_threshold) 1 else @min(cpus, max_threads);
 
     if (nthreads <= 1) {
-        scanRange(snap, &q, filter, now, 0, total, &top);
+        scanRange(snap, &q, filter_eff, &ex, now, 0, total, &top);
     } else {
         // Each worker ranks its slice into its own TopK; then merge. Slice 0 runs here.
         var parts: [max_threads]TopK = undefined;
@@ -861,12 +878,12 @@ pub fn searchFiltered(self: *Index, arena: Allocator, query: []const u8, filter:
             const start = @min(t * chunk, total);
             const end = @min(start + chunk, total);
             if (t == 0) continue;
-            threads[t] = std.Thread.spawn(.{}, scanRange, .{ snap, &q, filter, now, start, end, &parts[t] }) catch blk: {
-                scanRange(snap, &q, filter, now, start, end, &parts[t]); // fall back to inline
+            threads[t] = std.Thread.spawn(.{}, scanRange, .{ snap, &q, filter_eff, &ex, now, start, end, &parts[t] }) catch blk: {
+                scanRange(snap, &q, filter_eff, &ex, now, start, end, &parts[t]); // fall back to inline
                 break :blk null;
             };
         }
-        scanRange(snap, &q, filter, now, 0, @min(chunk, total), &parts[0]);
+        scanRange(snap, &q, filter_eff, &ex, now, 0, @min(chunk, total), &parts[0]);
         for (0..nthreads) |t| {
             if (threads[t]) |th| th.join();
             for (parts[t].buf[0..parts[t].n]) |r| top.insert(r);
@@ -1582,6 +1599,53 @@ test "filters combine" {
     try testing.expect(try run(idx, a, ".", .{ .modified_after = 1 }, &hits) >= 3);
 }
 
+test "query syntax: operators, phrases and exclusions" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write("report.pdf", "x");
+    try fx.write("report-backup.pdf", "x");
+    try fx.write("report.txt", "x");
+    try fx.write("big report.pdf", &@as([2000]u8, @splat('x')));
+    const idx = try fx.open();
+    defer idx.close();
+    _ = try idx.indexRoot(fx.root(), null, null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var hits: [16]Hit = undefined;
+    const a = arena.allocator();
+
+    try testing.expectEqual(@as(usize, 3), try run(idx, a, "report ext:pdf", .{}, &hits));
+    try testing.expectEqual(@as(usize, 2), try run(idx, a, "report ext:pdf -backup", .{}, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "report ext:pdf size:>1k", .{}, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "\"big report\"", .{}, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "report ext:txt", .{}, &hits));
+    try testing.expectEqual(@as(usize, 0), try run(idx, a, "report in:nonexistentfolder", .{}, &hits));
+}
+
+test "an empty query lists matches when a filter or operator narrows it" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.write("a.pdf", "x");
+    try fx.write("sub/c.txt", "x");
+    try fx.write("b.png", "x");
+    const idx = try fx.open();
+    defer idx.close();
+    _ = try idx.indexRoot(fx.root(), null, null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var hits: [16]Hit = undefined;
+    const a = arena.allocator();
+
+    try testing.expectEqual(@as(usize, 0), try run(idx, a, "", .{}, &hits));
+    try testing.expectEqual(@as(usize, 0), try run(idx, a, "   ", .{}, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "", .{ .kind = .images }, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "ext:pdf", .{}, &hits));
+    try testing.expectEqual(@as(usize, 1), try run(idx, a, "kind:images", .{}, &hits));
+    try testing.expect(try run(idx, a, "is:folder", .{}, &hits) >= 1);
+}
+
 test "sameSize finds files of exactly that size and respects the buffer" {
     var fx: Fixture = undefined;
     try fx.init();
@@ -1984,7 +2048,7 @@ test "the parallel search path agrees with the single-threaded one" {
     // Reference: rank the same snapshot on one thread and compare.
     const q = fuzzy.Query.parse("file4242.txt");
     var reference: TopK = .{ .k = max_hits };
-    scanRange(&idx.snap, &q, .{}, 0, 0, idx.snap.entries.len, &reference);
+    scanRange(&idx.snap, &q, .{}, &.{}, 0, 0, idx.snap.entries.len, &reference);
     try testing.expectEqual(reference.n, n);
     for (hits[0..n], reference.buf[0..n]) |h, r| try testing.expectEqual(r.score, h.score);
 
