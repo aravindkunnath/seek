@@ -224,6 +224,21 @@ export fn seek_find_duplicates(
     return @intCast(groups.len);
 }
 
+/// Which of `count` duplicate copies to keep, as an index into `paths`/`mtimes`.
+/// rule: 0 oldest, 1 newest, 2 shortest path, 3 a copy under `prefer` (NULL or "" = none).
+/// Returns -1 for a bad argument. Pure and thread-safe: it reads nothing from disk.
+export fn seek_dup_keeper(paths: ?[*]const [*:0]const u8, mtimes: ?[*]const i64, count: u32, rule: u8, prefer: ?[*:0]const u8) i32 {
+    const ps = paths orelse return -1;
+    const ms = mtimes orelse return -1;
+    if (count == 0 or count > 1 << 20 or rule > 3) return -1;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const slices = arena_state.allocator().alloc([]const u8, count) catch return -1;
+    for (slices, ps[0..count]) |*d, s| d.* = std.mem.span(s);
+    const pref: []const u8 = if (prefer) |x| std.mem.span(x) else "";
+    return @intCast(Index.chooseKeeper(slices, ms[0..count], @fromBackingInt(@intCast(rule)), pref));
+}
+
 pub const StrFn = *const fn (ctx: ?*anyopaque, s: [*:0]const u8, n: u64) callconv(.c) void;
 
 /// Calls `cb` once per saved folder with its path and indexed entry count. May wait for a running scan.

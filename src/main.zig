@@ -14,6 +14,8 @@ const usage =
     \\usage:
     \\  seek index [DIR...]          scan folders (default: all saved folders)
     \\  seek find QUERY... [-n N] [-l]
+    \\  seek dupes [-m MINBYTES] [-k oldest|newest|shortest|DIR]
+    \\                               list identical files; marks the copy to keep with "keep"
     \\  seek roots                   list saved folders
     \\  seek stats                   index size, database and log location
     \\
@@ -112,6 +114,37 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         std.debug.print("{d} results from {d} entries in {d}.{d:0>3} ms\n", .{ n, idx.fileCount(), @divTrunc(us, 1000), @mod(us, 1000) });
+    } else if (std.mem.eql(u8, cmd, "dupes")) {
+        var min_size: u64 = 1;
+        var rule: Index.KeepRule = .oldest;
+        var prefer: []const u8 = "";
+        var i: usize = 2;
+        while (i + 1 < args.len) : (i += 2) {
+            if (std.mem.eql(u8, args[i], "-m")) {
+                min_size = std.fmt.parseInt(u64, args[i + 1], 10) catch 1;
+            } else if (std.mem.eql(u8, args[i], "-k")) {
+                const v = args[i + 1];
+                if (std.mem.eql(u8, v, "oldest")) rule = .oldest else if (std.mem.eql(u8, v, "newest")) rule = .newest else if (std.mem.eql(u8, v, "shortest")) rule = .shortest_path else {
+                    rule = .in_folder;
+                    prefer = v;
+                }
+            }
+        }
+        const groups = try idx.findDuplicates(arena, min_size, null, null);
+        var saved: u64 = 0;
+        for (groups) |g| {
+            const paths = try arena.alloc([]const u8, g.files.len);
+            const mtimes = try arena.alloc(i64, g.files.len);
+            for (g.files, paths, mtimes) |f, *p, *m| {
+                p.* = f.path;
+                m.* = f.mtime;
+            }
+            const keep = Index.chooseKeeper(paths, mtimes, rule, prefer);
+            try out.print("{d} bytes x {d}\n", .{ g.size, g.files.len });
+            for (g.files, 0..) |f, j| try out.print("  {s} {s}\n", .{ if (j == keep) "keep" else "    ", f.path });
+            saved += g.reclaimable();
+        }
+        std.debug.print("{d} groups, {d} bytes reclaimable\n", .{ groups.len, saved });
     } else if (std.mem.eql(u8, cmd, "roots")) {
         const roots = try idx.roots(gpa);
         defer Index.freeRoots(gpa, roots);

@@ -90,6 +90,12 @@ typedef void (*seek_dup_group_fn)(void *ctx, uint64_t size, const char *const *p
 int64_t seek_find_duplicates(seek_index *idx, uint64_t min_size, seek_dup_progress_fn progress,
                              seek_dup_group_fn on_group, void *ctx);
 
+/* Which copy of a duplicate group to keep, as an index into paths/mtimes (the arrays a
+ * seek_dup_group_fn receives). rule: 0 oldest, 1 newest, 2 shortest path, 3 a copy under the
+ * folder `prefer` (NULL or "" = none; falls back to the oldest). The others are the ones to Trash.
+ * Returns -1 for a bad argument. Pure and thread-safe: it never touches the disk. */
+int seek_dup_keeper(const char *const *paths, const int64_t *mtimes, uint32_t count, uint8_t rule, const char *prefer);
+
 /* Folder and exclusion management. The list functions call cb once per item (n = entry count for
  * folders, 0 otherwise) and may block while a scan runs: call them from a background thread. */
 typedef void (*seek_str_fn)(void *ctx, const char *s, uint64_t n);

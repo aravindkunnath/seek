@@ -946,6 +946,42 @@ pub const DupGroup = struct {
     }
 };
 
+/// Which copy of a duplicate group to keep; the rest are the ones to Trash.
+pub const KeepRule = enum(u8) {
+    oldest, // the earliest modified copy (usually the original)
+    newest,
+    shortest_path, // the copy closest to a root, ties broken by oldest
+    in_folder, // a copy under `prefer`; if none or several, the oldest of those (else of all)
+};
+
+/// Index of the copy to keep among `paths`/`mtimes` (same length, at least 1; empty returns 0).
+/// Pure: it never touches the disk, so the app can preview the choice before trashing anything.
+pub fn chooseKeeper(paths: []const []const u8, mtimes: []const i64, rule: KeepRule, prefer: []const u8) usize {
+    if (paths.len == 0) return 0;
+    const pref = trimSlash(prefer);
+    var best: usize = 0;
+    var best_in = false;
+    for (paths, 0..) |path, i| {
+        const in = rule == .in_folder and pref.len > 0 and path.len > pref.len and
+            std.mem.startsWith(u8, path, pref) and path[pref.len] == '/';
+        if (i == 0) {
+            best_in = in;
+            continue;
+        }
+        const better = switch (rule) {
+            .oldest => mtimes[i] < mtimes[best],
+            .newest => mtimes[i] > mtimes[best],
+            .shortest_path => paths[i].len < paths[best].len or (paths[i].len == paths[best].len and mtimes[i] < mtimes[best]),
+            .in_folder => (in and !best_in) or (in == best_in and mtimes[i] < mtimes[best]),
+        };
+        if (better) {
+            best = i;
+            best_in = in;
+        }
+    }
+    return best;
+}
+
 /// Called as hashing proceeds with files done and total to hash. A nonzero return cancels.
 pub const DupProgressFn = *const fn (ctx: ?*anyopaque, done: u64, total: u64) callconv(.c) c_int;
 
@@ -2692,4 +2728,18 @@ test "hard links to one file are not duplicates of each other" {
     const groups = try idx.findDuplicates(arena_state.allocator(), 0, null, null);
     try testing.expectEqual(@as(usize, 1), groups.len);
     try testing.expectEqual(@as(usize, 2), groups[0].files.len); // a.txt/link.txt count once, plus copy.txt
+}
+
+test "chooseKeeper applies each rule and breaks ties predictably" {
+    const paths = [_][]const u8{ "/a/deep/dir/x.txt", "/a/x.txt", "/bb/x.txt" };
+    const mt = [_]i64{ 30, 20, 10 };
+    try testing.expectEqual(@as(usize, 2), chooseKeeper(&paths, &mt, .oldest, ""));
+    try testing.expectEqual(@as(usize, 0), chooseKeeper(&paths, &mt, .newest, ""));
+    try testing.expectEqual(@as(usize, 1), chooseKeeper(&paths, &mt, .shortest_path, ""));
+    try testing.expectEqual(@as(usize, 1), chooseKeeper(&paths, &mt, .in_folder, "/a/"));
+    try testing.expectEqual(@as(usize, 0), chooseKeeper(&paths, &mt, .in_folder, "/a/deep"));
+    // a folder that matches nothing, or only by name prefix, falls back to the oldest
+    try testing.expectEqual(@as(usize, 2), chooseKeeper(&paths, &mt, .in_folder, "/zzz"));
+    try testing.expectEqual(@as(usize, 2), chooseKeeper(&paths, &mt, .in_folder, "/a/dee"));
+    try testing.expectEqual(@as(usize, 0), chooseKeeper(&.{}, &.{}, .oldest, ""));
 }

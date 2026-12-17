@@ -1600,10 +1600,345 @@ static void OnIndexProgress(void *ctx, uint64_t seen);
 
 static OSStatus OnHotKey(EventHandlerCallRef next, EventRef event, void *userData);
 
+// ------------------------------------------------------------------ duplicates window
+// Finds identical files (by content hash, in the core), proposes one copy per group to keep, and
+// moves the rest to the Trash after a confirmation. Nothing is deleted outright: the Trash can undo it.
+
+@protocol SeekDupesHost <NSObject>
+- (seek_index *)dupesIndex;
+- (void)dupesTrashed; // files left the disk: the host should rescan
+@end
+
+@interface SeekDupGroup : NSObject
+@property uint64_t size;
+@property(strong) NSArray<NSString *> *paths;
+@property(strong) NSArray<NSNumber *> *mtimes;
+@property(strong) NSMutableIndexSet *trash; // indexes into paths that will be trashed
+@end
+@implementation SeekDupGroup
+@end
+
+@interface SeekDuplicates : NSObject <NSTableViewDataSource, NSTableViewDelegate>
+@property(readonly) NSWindow *window;
+@property(readonly) volatile int *cancelFlag;
+- (instancetype)initWithHost:(id<SeekDupesHost>)host;
+- (void)show;
+- (void)progressDone:(uint64_t)done total:(uint64_t)total;
+@end
+
+typedef struct {
+    void *groups;  // NSMutableArray<SeekDupGroup *> *, bridged
+    void *window;  // SeekDuplicates *, bridged
+} SeekDupCtx;
+
+static int OnDupProgress(void *ctx, uint64_t done, uint64_t total);
+static void OnDupGroup(void *ctx, uint64_t size, const char *const *paths, const int64_t *mtimes, uint32_t count);
+
+@implementation SeekDuplicates {
+    __weak id<SeekDupesHost> _host;
+    NSWindow *_win;
+    NSTableView *_table;
+    NSTextField *_status;
+    NSProgressIndicator *_spinner;
+    NSPopUpButton *_rule;
+    NSButton *_trashButton;
+    NSButton *_scanButton;
+    NSMutableArray<SeekDupGroup *> *_groups;
+    NSMutableArray *_rows; // SeekDupGroup (header) or @[group, @(index)] (file)
+    NSString *_preferFolder;
+    volatile int _cancel;
+    BOOL _scanning;
+}
+
+- (NSWindow *)window { return _win; }
+- (volatile int *)cancelFlag { return &_cancel; }
+
+- (instancetype)initWithHost:(id<SeekDupesHost>)host {
+    if (!(self = [super init])) return nil;
+    _host = host;
+    _groups = [NSMutableArray new];
+    _rows = [NSMutableArray new];
+    _win = MakeWindow(@"Duplicate Files", 760, 560);
+    _win.contentMinSize = NSMakeSize(560, 360);
+    _win.styleMask |= NSWindowStyleMaskResizable;
+    NSView *content = _win.contentView;
+
+    _scanButton = [NSButton buttonWithTitle:@"Find Duplicates" target:self action:@selector(scan)];
+    _rule = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [_rule addItemsWithTitles:@[ @"Keep the oldest", @"Keep the newest", @"Keep the shortest path", @"Keep one in a folder…" ]];
+    _rule.target = self;
+    _rule.action = @selector(ruleChanged:);
+    _rule.toolTip = @"Which copy in each group stays; the others are ticked for the Trash";
+    _spinner = [NSProgressIndicator new];
+    _spinner.style = NSProgressIndicatorStyleBar;
+    _spinner.indeterminate = NO;
+    _spinner.hidden = YES;
+    _status = MakeLabel(@"Click Find Duplicates to compare file contents.", 12, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    _trashButton = [NSButton buttonWithTitle:@"Move to Trash" target:self action:@selector(trashSelected)];
+    _trashButton.enabled = NO;
+
+    NSScrollView *scroll = [NSScrollView new];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    _table = [NSTableView new];
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.rowHeight = 24;
+    _table.allowsMultipleSelection = YES;
+    NSArray *cols = @[ @[ @"trash", @"Trash", @60 ], @[ @"file", @"File", @380 ], @[ @"mod", @"Modified", @130 ], @[ @"size", @"Size", @80 ] ];
+    for (NSArray *c in cols) {
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:c[0]];
+        col.title = c[1];
+        col.width = [c[2] doubleValue];
+        if ([c[0] isEqualToString:@"file"]) col.resizingMask = NSTableColumnAutoresizingMask;
+        [_table addTableColumn:col];
+    }
+    scroll.documentView = _table;
+
+    NSStackView *top = [NSStackView stackViewWithViews:@[ _scanButton, _rule, _spinner ]];
+    top.spacing = 10;
+    [_status setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *bottom = [NSStackView stackViewWithViews:@[ _status, _trashButton ]];
+    bottom.spacing = 10;
+    NSStackView *all = [NSStackView stackViewWithViews:@[ top, scroll, bottom ]];
+    all.orientation = NSUserInterfaceLayoutOrientationVertical;
+    all.alignment = NSLayoutAttributeLeading;
+    all.spacing = 10;
+    all.edgeInsets = NSEdgeInsetsMake(14, 14, 14, 14);
+    all.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:all];
+    [NSLayoutConstraint activateConstraints:@[
+        [all.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [all.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [all.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [all.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [scroll.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-28],
+        [bottom.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-28],
+        [_spinner.widthAnchor constraintEqualToConstant:200],
+    ]];
+    return self;
+}
+
+- (void)show {
+    [_win makeKeyAndOrderFront:nil];
+    if (!_scanning && _groups.count == 0) [self scan];
+}
+
+- (NSString *)sizeText:(uint64_t)n {
+    return [NSByteCountFormatter stringFromByteCount:(long long)n countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+// ---- scanning (background queue; the core reads each candidate file once and caches the hash)
+
+- (void)scan {
+    if (_scanning) { _cancel = 1; return; } // the button is Cancel while scanning
+    seek_index *idx = _host.dupesIndex;
+    if (!idx) return;
+    _scanning = YES;
+    _cancel = 0;
+    _scanButton.title = @"Cancel";
+    _spinner.hidden = NO;
+    _spinner.doubleValue = 0;
+    _trashButton.enabled = NO;
+    _status.stringValue = @"Comparing file contents…";
+    NSMutableArray<SeekDupGroup *> *found = [NSMutableArray new];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        SeekDupCtx c = {(__bridge void *)found, (__bridge void *)self};
+        int64_t n = seek_find_duplicates(idx, 1, OnDupProgress, OnDupGroup, &c);
+        dispatch_async(dispatch_get_main_queue(), ^{ [self finishedScan:found result:n]; });
+    });
+}
+
+- (void)progressDone:(uint64_t)done total:(uint64_t)total {
+    _spinner.maxValue = total ? (double)total : 1;
+    _spinner.doubleValue = (double)done;
+}
+
+- (void)finishedScan:(NSMutableArray<SeekDupGroup *> *)found result:(int64_t)n {
+    _scanning = NO;
+    _scanButton.title = @"Find Duplicates";
+    _spinner.hidden = YES;
+    if (n == -1) {
+        _status.stringValue = @"Couldn't compare files. See Seek's log for details.";
+        return;
+    }
+    _groups = found;
+    [self applyRule];
+    if (n == -2) _status.stringValue = [@"Canceled. " stringByAppendingString:_status.stringValue];
+}
+
+// ---- keep rule: ticks every copy except the one to keep
+
+- (void)ruleChanged:(NSPopUpButton *)sender {
+    if (sender.indexOfSelectedItem == 3) {
+        NSOpenPanel *p = [NSOpenPanel openPanel];
+        p.canChooseDirectories = YES;
+        p.canChooseFiles = NO;
+        p.message = @"Keep copies in this folder; duplicates elsewhere are ticked for the Trash.";
+        if ([p runModal] == NSModalResponseOK) _preferFolder = p.URL.path;
+        else [sender selectItemAtIndex:0];
+    }
+    [self applyRule];
+}
+
+- (void)applyRule {
+    NSInteger rule = _rule.indexOfSelectedItem;
+    for (SeekDupGroup *g in _groups) {
+        NSUInteger n = g.paths.count;
+        const char **ps = calloc(n, sizeof *ps);
+        int64_t *ms = calloc(n, sizeof *ms);
+        if (!ps || !ms) { free(ps); free(ms); g.trash = [NSMutableIndexSet indexSet]; continue; }
+        for (NSUInteger i = 0; i < n; i++) { ps[i] = g.paths[i].fileSystemRepresentation; ms[i] = g.mtimes[i].longLongValue; }
+        int keep = seek_dup_keeper(ps, ms, (uint32_t)n, (uint8_t)rule, _preferFolder.fileSystemRepresentation);
+        free(ps);
+        free(ms);
+        g.trash = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, n)];
+        if (keep >= 0) [g.trash removeIndex:(NSUInteger)keep];
+        else [g.trash removeAllIndexes]; // unknown rule: propose nothing
+    }
+    [self rebuildRows];
+}
+
+- (void)rebuildRows {
+    [_rows removeAllObjects];
+    for (SeekDupGroup *g in _groups) {
+        [_rows addObject:g];
+        for (NSUInteger i = 0; i < g.paths.count; i++) [_rows addObject:@[ g, @(i) ]];
+    }
+    [_table reloadData];
+    [self updateSummary];
+}
+
+- (void)updateSummary {
+    uint64_t bytes = 0;
+    NSUInteger files = 0;
+    for (SeekDupGroup *g in _groups) { files += g.trash.count; bytes += g.size * g.trash.count; }
+    _trashButton.enabled = files > 0 && !_scanning;
+    _trashButton.title = files ? [NSString stringWithFormat:@"Move %lu to Trash", (unsigned long)files] : @"Move to Trash";
+    _status.stringValue = _groups.count
+        ? [NSString stringWithFormat:@"%lu groups · %lu files ticked · %@ to free", (unsigned long)_groups.count,
+                                     (unsigned long)files, [self sizeText:bytes]]
+        : @"No duplicate files found.";
+}
+
+// ---- table
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)_rows.count; }
+- (BOOL)tableView:(NSTableView *)t isGroupRow:(NSInteger)row { return [_rows[row] isKindOfClass:SeekDupGroup.class]; }
+- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)row { return ![self tableView:t isGroupRow:row]; }
+
+- (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
+    id r = _rows[row];
+    if ([r isKindOfClass:SeekDupGroup.class]) {
+        SeekDupGroup *g = r;
+        NSString *s = [NSString stringWithFormat:@"%lu copies · %@ each · %@ to free", (unsigned long)g.paths.count,
+                                                 [self sizeText:g.size], [self sizeText:g.size * (g.paths.count - 1)]];
+        return MakeLabel(s, 12, NSFontWeightSemibold, NSColor.secondaryLabelColor);
+    }
+    SeekDupGroup *g = r[0];
+    NSUInteger i = [r[1] unsignedIntegerValue];
+    NSString *path = g.paths[i];
+    if ([col.identifier isEqualToString:@"trash"]) {
+        NSButton *b = [NSButton checkboxWithTitle:@"" target:self action:@selector(toggled:)];
+        b.state = [g.trash containsIndex:i] ? NSControlStateValueOn : NSControlStateValueOff;
+        b.tag = row;
+        b.accessibilityLabel = [@"Move to Trash: " stringByAppendingString:path.lastPathComponent];
+        return b;
+    }
+    if ([col.identifier isEqualToString:@"file"]) {
+        NSTextField *l = MakeLabel(path.stringByAbbreviatingWithTildeInPath, 12, NSFontWeightRegular, NSColor.labelColor);
+        l.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        l.toolTip = path;
+        return l;
+    }
+    if ([col.identifier isEqualToString:@"mod"]) {
+        NSDate *d = [NSDate dateWithTimeIntervalSince1970:g.mtimes[i].doubleValue];
+        return MakeLabel([NSDateFormatter localizedStringFromDate:d dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterNoStyle],
+                         12, NSFontWeightRegular, NSColor.secondaryLabelColor);
+    }
+    return MakeLabel([self sizeText:g.size], 12, NSFontWeightRegular, NSColor.secondaryLabelColor);
+}
+
+- (void)toggled:(NSButton *)b {
+    id r = _rows[b.tag];
+    SeekDupGroup *g = r[0];
+    NSUInteger i = [r[1] unsignedIntegerValue];
+    if (b.state == NSControlStateValueOn) [g.trash addIndex:i];
+    else [g.trash removeIndex:i];
+    [self updateSummary];
+}
+
+// ---- trashing
+
+- (void)trashSelected {
+    NSMutableArray<NSString *> *victims = [NSMutableArray new];
+    for (SeekDupGroup *g in _groups) {
+        if (g.trash.count >= g.paths.count) continue; // never trash every copy of a file
+        [g.trash enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) { [victims addObject:g.paths[i]]; }];
+    }
+    if (victims.count == 0) {
+        _status.stringValue = @"Every copy in a group is ticked. Untick one to keep.";
+        return;
+    }
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"Move %lu files to the Trash?", (unsigned long)victims.count];
+    a.informativeText = @"One copy of each file stays where it is. You can put the others back from the Trash.";
+    [a addButtonWithTitle:@"Move to Trash"];
+    [a addButtonWithTitle:@"Cancel"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+
+    NSUInteger failed = 0;
+    NSMutableSet<NSString *> *gone = [NSMutableSet new];
+    for (NSString *p in victims) {
+        if ([NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:p] resultingItemURL:nil error:nil]) [gone addObject:p];
+        else failed++;
+    }
+    for (SeekDupGroup *g in [_groups copy]) {
+        NSMutableArray *ps = [NSMutableArray new], *ms = [NSMutableArray new];
+        for (NSUInteger i = 0; i < g.paths.count; i++) {
+            if ([gone containsObject:g.paths[i]]) continue;
+            [ps addObject:g.paths[i]];
+            [ms addObject:g.mtimes[i]];
+        }
+        if (ps.count < 2) { [_groups removeObject:g]; continue; }
+        g.paths = ps;
+        g.mtimes = ms;
+    }
+    [self applyRule];
+    [_host dupesTrashed];
+    if (failed) {
+        _status.stringValue = [NSString stringWithFormat:@"%lu files couldn't be moved (in use or read-only). %@",
+                                                         (unsigned long)failed, _status.stringValue];
+    }
+}
+@end
+
+static int OnDupProgress(void *ctx, uint64_t done, uint64_t total) {
+    SeekDupCtx *c = ctx;
+    SeekDuplicates *w = (__bridge SeekDuplicates *)c->window;
+    if (done % 8 == 0 || done == total) dispatch_async(dispatch_get_main_queue(), ^{ [w progressDone:done total:total]; });
+    return *w.cancelFlag;
+}
+
+static void OnDupGroup(void *ctx, uint64_t size, const char *const *paths, const int64_t *mtimes, uint32_t count) {
+    SeekDupCtx *c = ctx;
+    NSMutableArray<SeekDupGroup *> *groups = (__bridge NSMutableArray *)c->groups;
+    SeekDupGroup *g = [SeekDupGroup new];
+    g.size = size;
+    NSMutableArray *ps = [NSMutableArray arrayWithCapacity:count], *ms = [NSMutableArray arrayWithCapacity:count];
+    for (uint32_t i = 0; i < count; i++) {
+        [ps addObject:[NSFileManager.defaultManager stringWithFileSystemRepresentation:paths[i] length:strlen(paths[i])]];
+        [ms addObject:@(mtimes[i])];
+    }
+    g.paths = ps;
+    g.mtimes = ms;
+    [groups addObject:g]; // only the scanning thread touches it until the scan finishes
+}
+
 // ------------------------------------------------------------------ app
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate,
-                                   NSTableViewDataSource, NSTableViewDelegate, SeekPanelKeys, SeekOnboardingHost>
+                                   NSTableViewDataSource, NSTableViewDelegate, SeekPanelKeys, SeekOnboardingHost, SeekDupesHost>
 @end
 
 @implementation AppDelegate {
@@ -1632,6 +1967,7 @@ static OSStatus OnHotKey(EventHandlerCallRef next, EventRef event, void *userDat
     NSView *_dot;
     NSTextField *_count;
     SeekSettings *_settings;
+    SeekDuplicates *_dupes;
     SeekOnboarding *_onboarding;
     NSString *_statusLine;
     NSArray<SeekItem *> *_results;
@@ -1904,6 +2240,8 @@ static OSStatus OnHotKey(EventHandlerCallRef next, EventRef event, void *userDat
     _statusMenuLine.enabled = NO;
     NSMenuItem *welcome = [m addItemWithTitle:@"Welcome Tour…" action:@selector(showOnboarding) keyEquivalent:@""];
     welcome.target = self;
+    NSMenuItem *dupes = [m addItemWithTitle:@"Find Duplicate Files…" action:@selector(showDuplicates) keyEquivalent:@""];
+    dupes.target = self;
     NSMenuItem *prefs = [m addItemWithTitle:@"Settings…" action:@selector(showSettings) keyEquivalent:@","];
     prefs.target = self;
     [m addItem:NSMenuItem.separatorItem];
@@ -2475,6 +2813,17 @@ static OSStatus OnHotKey(EventHandlerCallRef next, EventRef event, void *userDat
     [self showSettings];
     return NO;
 }
+
+- (void)showDuplicates {
+    if (!_dupes) _dupes = [[SeekDuplicates alloc] initWithHost:self];
+    [self hidePanel];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_dupes show];
+}
+
+// ---- SeekDupesHost
+- (seek_index *)dupesIndex { return _idx; }
+- (void)dupesTrashed { [self reindexAll]; }
 
 - (void)showSettings {
     if (!_settings) _settings = [[SeekSettings alloc] initWithHost:self];

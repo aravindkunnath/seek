@@ -96,6 +96,16 @@ int main(int argc, char **argv) {
     CHECK(d.groups == 0);
     CHECK(seek_find_duplicates(idx, 0, NULL, on_group, &d) == 2);
     CHECK(d.groups == 2 && d.files == 4 && d.first_size == strlen("a much longer body") && d.oldest_first);
+    {
+        const char *ps[] = {"/a/deep/x", "/a/x", "/bb/x"};
+        int64_t ms[] = {30, 20, 10};
+        CHECK(seek_dup_keeper(ps, ms, 3, 0, NULL) == 2);
+        CHECK(seek_dup_keeper(ps, ms, 3, 1, NULL) == 0);
+        CHECK(seek_dup_keeper(ps, ms, 3, 2, NULL) == 1);
+        CHECK(seek_dup_keeper(ps, ms, 3, 3, "/a") == 1);
+        CHECK(seek_dup_keeper(ps, ms, 0, 0, NULL) == -1 && seek_dup_keeper(ps, ms, 3, 9, NULL) == -1);
+        CHECK(seek_dup_keeper(NULL, ms, 3, 0, NULL) == -1);
+    }
     CHECK(seek_find_duplicates(idx, 10, NULL, NULL, NULL) == 1); /* min_size drops the small pair */
     CHECK(seek_remove_root(idx, dd_real) == 0);
     {
