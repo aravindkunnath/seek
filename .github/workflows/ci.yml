@@ -1,0 +1,61 @@
+name: CI
+
+# Every push to any branch, and every pull request: build, lint and test.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  linux:
+    name: Core (Linux) - check, ReleaseSafe, ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: |
+          python3 -m pip install --user "ziglang==${ZIG_VERSION}"
+          echo "$(python3 -c 'import ziglang,os;print(os.path.dirname(ziglang.__file__))')" >> "$GITHUB_PATH"
+      - name: zig version
+        run: zig version
+      # fmt-check, lint, tests (objc-check and netcheck are macOS-only and skip here)
+      - name: check-deep
+        run: zig build check-deep
+
+  macos:
+    name: App (macOS) - check, build Seek.app
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig-venv"
+          "$RUNNER_TEMP/zig-venv/bin/pip" install "ziglang==${ZIG_VERSION}"
+          echo "$("$RUNNER_TEMP/zig-venv/bin/python" -c 'import ziglang,os;print(os.path.dirname(ziglang.__file__))')" >> "$GITHUB_PATH"
+      - name: zig version
+        run: zig version
+      # fmt-check, lint, objc-check (-Werror + clang analyzer), tests, netcheck
+      - name: check
+        run: zig build check
+      - name: Build Seek.app
+        run: zig build app
+      - name: Package Seek.app
+        run: ditto -c -k --keepParent zig-out/Seek.app Seek.app.zip
+      - name: Upload Seek.app (ad-hoc signed)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Seek-app-${{ github.sha }}
+          path: Seek.app.zip
+          retention-days: 14
